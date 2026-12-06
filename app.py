@@ -1,10 +1,9 @@
 import os
 import traceback
-from flask import Flask, request, jsonify
 from catboost import CatBoostRegressor
 import pandas as pd
-
-app = Flask(__name__)
+import gradio as gr
+import spaces
 
 # 1. MEMUAT 8 MODEL
 print("Sedang memuat 8 model AI...")
@@ -30,88 +29,120 @@ except Exception as e:
     traceback.print_exc()
 
 
-@app.route("/", methods=["GET"])
-def health():
-    loaded = bool(models)
-    return jsonify({
-        "status": "ok" if loaded else "error",
-        "models_loaded": loaded,
-    }), (200 if loaded else 500)
+@spaces.GPU
+def jalankan_prediksi(model_terpilih, input_data):
+    hasil = float(model_terpilih.predict(input_data)[0])
+    return max(0.0, hasil)
 
 
-# 2. ENDPOINT PREDIKSI
-@app.route("/predict", methods=["POST"])
-def predict():
+def bangun_input_df(data: dict) -> tuple[str, str, pd.DataFrame]:
+    jenis_waktu = data.get("jenis_waktu")
+    kategori = data.get("kategori")
+
+    if jenis_waktu not in models or kategori not in models[jenis_waktu]:
+        raise ValueError("Kombinasi jenis_waktu atau kategori tidak valid.")
+
+    promo_col = f"Promo_{kategori.split('_')[0].capitalize()}"
+    fitur_prefix = kategori.title()
+
+    if jenis_waktu == "harian":
+        required_keys = ["bulan", "is_weekend", "is_gajian", "hari_libur", "status_promo", "h_min_1", "h_min_7"]
+        missing = [k for k in required_keys if k not in data]
+        if missing:
+            raise ValueError(f"Field kurang: {', '.join(missing)}")
+
+        df = pd.DataFrame([{
+            "Bulan": int(data["bulan"]),
+            "Is_Weekend": int(data["is_weekend"]),
+            "Is_Gajian": int(data["is_gajian"]),
+            "Hari_Libur": int(data["hari_libur"]),
+            promo_col: int(data["status_promo"]),
+            f"{fitur_prefix}_H_Min_1": float(data["h_min_1"]),
+            f"{fitur_prefix}_H_Min_7": float(data["h_min_7"]),
+        }])
+        return jenis_waktu, kategori, df
+
+    elif jenis_waktu == "bulanan":
+        required_keys = ["tahun", "bulan", "hari_libur", "status_promo", "b_min_1"]
+        missing = [k for k in required_keys if k not in data]
+        if missing:
+            raise ValueError(f"Field kurang: {', '.join(missing)}")
+
+        df = pd.DataFrame([{
+            "Tahun": int(data["tahun"]),
+            "Bulan": int(data["bulan"]),
+            "Hari_Libur": int(data["hari_libur"]),
+            promo_col: int(data["status_promo"]),
+            f"{fitur_prefix}_B_Min_1": float(data["b_min_1"]),
+        }])
+        return jenis_waktu, kategori, df
+
+    raise ValueError("jenis_waktu harus 'harian' atau 'bulanan'.")
+
+
+def prediksi_gradio(jenis_waktu, kategori, bulan, tahun, is_weekend, is_gajian, hari_libur, status_promo, lag_1, lag_7):
     if not models:
-        return jsonify({"status": "error", "message": "Model belum berhasil dimuat."}), 500
-
+        return {"status": "error", "message": "Model belum berhasil dimuat."}
     try:
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify({"status": "error", "message": "Payload JSON tidak valid."}), 400
-
-        jenis_waktu = data.get("jenis_waktu")  # 'harian' atau 'bulanan'
-        kategori = data.get("kategori")        # misal: 'kemeja_pria'
-
-        if jenis_waktu not in models or kategori not in models[jenis_waktu]:
-            return jsonify({
-                "status": "error",
-                "message": "Kombinasi jenis_waktu atau kategori tidak valid."
-            }), 400
-
-        model_terpilih = models[jenis_waktu][kategori]
-
-        # Penamaan kolom promo & lag (pastikan huruf besar/kecil sesuai saat training)
-        promo_col = f"Promo_{kategori.split('_')[0].capitalize()}"
-        fitur_prefix = kategori.capitalize()  # ubah ke .title() jika saat training 'Kemeja_Pria'
-
-        if jenis_waktu == "harian":
-            required_keys = ["bulan", "is_weekend", "is_gajian", "hari_libur", "status_promo", "h_min_1", "h_min_7"]
-            missing = [k for k in required_keys if k not in data]
-            if missing:
-                return jsonify({"status": "error", "message": f"Field kurang: {', '.join(missing)}"}), 400
-
-            input_data = pd.DataFrame([{
-                "Bulan": int(data["bulan"]),
-                "Is_Weekend": int(data["is_weekend"]),
-                "Is_Gajian": int(data["is_gajian"]),
-                "Hari_Libur": int(data["hari_libur"]),
-                promo_col: int(data["status_promo"]),
-                f"{fitur_prefix}_H_Min_1": float(data["h_min_1"]),
-                f"{fitur_prefix}_H_Min_7": float(data["h_min_7"]),
-            }])
-
-        elif jenis_waktu == "bulanan":
-            required_keys = ["tahun", "bulan", "hari_libur", "status_promo", "b_min_1"]
-            missing = [k for k in required_keys if k not in data]
-            if missing:
-                return jsonify({"status": "error", "message": f"Field kurang: {', '.join(missing)}"}), 400
-
-            input_data = pd.DataFrame([{
-                "Tahun": int(data["tahun"]),
-                "Bulan": int(data["bulan"]),
-                "Hari_Libur": int(data["hari_libur"]),
-                promo_col: int(data["status_promo"]),
-                f"{fitur_prefix}_B_Min_1": float(data["b_min_1"]),
-            }])
-
-        hasil_prediksi = float(model_terpilih.predict(input_data)[0])
-        hasil_prediksi = max(0.0, hasil_prediksi)
-
-        return jsonify({
-            "status": "success",
+        payload = {
             "jenis_waktu": jenis_waktu,
             "kategori": kategori,
-            "prediksi": round(hasil_prediksi),
-        })
-
-    except (ValueError, TypeError) as e:
-        return jsonify({"status": "error", "message": f"Tipe data input tidak sesuai: {str(e)}"}), 400
+            "bulan": bulan,
+            "tahun": tahun,
+            "is_weekend": is_weekend,
+            "is_gajian": is_gajian,
+            "hari_libur": hari_libur,
+            "status_promo": status_promo,
+            "h_min_1": lag_1,
+            "h_min_7": lag_7,
+            "b_min_1": lag_1,
+        }
+        jw, kat, input_data = bangun_input_df(payload)
+        hasil = jalankan_prediksi(models[jw][kat], input_data)
+        return {
+            "status": "success",
+            "jenis_waktu": jw,
+            "kategori": kat,
+            "prediksi": round(hasil),
+        }
     except Exception as e:
         traceback.print_exc()
-        return jsonify({"status": "error", "message": str(e)}), 500
+        return {"status": "error", "message": str(e)}
 
+
+with gr.Blocks(title="CatBoost Sales Forecasting") as demo:
+    gr.Markdown("## CatBoost Sales Forecasting (ZeroGPU)")
+    with gr.Row():
+        jenis_waktu_in = gr.Dropdown(["harian", "bulanan"], value="harian", label="Jenis Waktu")
+        kategori_in = gr.Dropdown(
+            ["kemeja_pria", "blouse_wanita", "batik_sarimbit", "kain_meteran"],
+            value="kemeja_pria",
+            label="Kategori",
+        )
+    with gr.Row():
+        bulan_in = gr.Number(value=12, label="Bulan")
+        tahun_in = gr.Number(value=2026, label="Tahun")
+        hari_libur_in = gr.Number(value=0, label="Hari Libur")
+        status_promo_in = gr.Number(value=0, label="Status Promo")
+    with gr.Row():
+        is_weekend_in = gr.Number(value=0, label="Is Weekend (Harian)")
+        is_gajian_in = gr.Number(value=0, label="Is Gajian (Harian)")
+        lag_1_in = gr.Number(value=10, label="Lag H-1 / B-1")
+        lag_7_in = gr.Number(value=10, label="Lag H-7 (Harian)")
+
+    btn = gr.Button("Prediksi")
+    output_json = gr.JSON(label="Hasil Prediksi")
+
+    btn.click(
+        fn=prediksi_gradio,
+        inputs=[
+            jenis_waktu_in, kategori_in, bulan_in, tahun_in,
+            is_weekend_in, is_gajian_in, hari_libur_in, status_promo_in,
+            lag_1_in, lag_7_in,
+        ],
+        outputs=output_json,
+    )
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    demo.launch(server_name="0.0.0.0", server_port=port)
